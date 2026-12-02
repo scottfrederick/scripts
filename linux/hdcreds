@@ -1,7 +1,42 @@
 #!/bin/bash
+# HeroDevs credentials.
+#
+# Fetches registry credentials from 1Password and exports them for Maven,
+# Gradle and gh. Results are cached so that `op` is invoked at most once per
+# TTL window rather than once per shell.
+#
+# The cache lives in $XDG_RUNTIME_DIR (tmpfs, mode 0700, removed at logout),
+# so credentials never reach a physical disk. If $XDG_RUNTIME_DIR is not
+# available, caching is skipped rather than falling back to a less private
+# location such as /tmp.
+#
+# Environment:
+#   HDCREDS_SKIP   set to any value to skip credential loading entirely
+#   HDCREDS_TTL    cache lifetime in seconds (default 43200 = 12 hours)
+#   HDCREDS_FORCE  set to any value to bypass and refresh the cache
 
 [[ -n "$INTELLIJ_ENVIRONMENT_READER" ]] && return 0
 [[ -n "$GITHUB_TOKEN" ]] && return 0
+[[ -n "$HDCREDS_SKIP" ]] && return 0
+
+HDCREDS_TTL=${HDCREDS_TTL:-43200}
+
+_hdcreds_cache=""
+if [[ -n "$XDG_RUNTIME_DIR" && -d "$XDG_RUNTIME_DIR" ]]; then
+	_hdcreds_cache="$XDG_RUNTIME_DIR/hdcreds.env"
+fi
+
+# Reuse the cache only if it is a regular file (not a symlink), owned by us,
+# and younger than the TTL.
+if [[ -z "$HDCREDS_FORCE" && -n "$_hdcreds_cache" && -f "$_hdcreds_cache" && ! -L "$_hdcreds_cache" && -O "$_hdcreds_cache" ]]; then
+	_hdcreds_age=$(( $(date +%s) - $(stat -c %Y "$_hdcreds_cache") ))
+	if (( _hdcreds_age < HDCREDS_TTL )); then
+		source "$_hdcreds_cache"
+		unset _hdcreds_cache _hdcreds_age
+		return 0
+	fi
+	unset _hdcreds_age
+fi
 
 gh_user=$(op read "op://employee/herodevs-nes-github-registry/username")
 gh_token=$(op read "op://employee/herodevs-nes-github-registry/password")
@@ -15,6 +50,15 @@ dev_token=$(op read "op://Java Squad/nes-dev-registry-test-tokens/allaccess")
 prod_user=scott@herodevs.com
 prod_token=$(op read "op://Java Squad/nes-prod-registry-test-tokens/allaccess")
 
+# If any read failed or came back empty, export nothing and cache nothing.
+# A cache of blank tokens would otherwise poison every shell until it expired.
+if [[ -z "$gh_user" || -z "$gh_token" || -z "$artifactory_user" || -z "$artifactory_token" || -z "$dev_token" || -z "$prod_token" ]]; then
+	echo "hdcreds: one or more 1Password reads failed; credentials not loaded" >&2
+	echo "hdcreds: run 'op signin' and open a new shell" >&2
+	unset _hdcreds_cache gh_user gh_token artifactory_user artifactory_token
+	unset dev_user dev_token prod_user prod_token
+	return 1
+fi
 
 export GITHUB_USER=${gh_user}
 export GITHUB_TOKEN=${gh_token}
@@ -46,3 +90,42 @@ export NES_PROD_TOKEN=${prod_token}
 export ARTIFACTORY_URL=https://nes.jfrog.io/artifactory
 export ARTIFACTORY_USER=${artifactory_user}
 export ARTIFACTORY_TOKEN=${artifactory_token}
+
+# Write the cache atomically: create at 0600 in the destination directory,
+# populate, then rename over the target, so no reader ever sees a partial or
+# world-readable file. %q quoting survives any character in a token.
+if [[ -n "$_hdcreds_cache" ]]; then
+	_hdcreds_tmp="${_hdcreds_cache}.$$"
+	_hdcreds_umask=$(umask)
+	umask 077
+	rm -f "$_hdcreds_tmp"
+	if {
+		printf 'export GITHUB_USER=%q\n' "$GITHUB_USER"
+		printf 'export GITHUB_TOKEN=%q\n' "$GITHUB_TOKEN"
+		printf 'export NES_MAVEN_URL=%q\n' "$NES_MAVEN_URL"
+		printf 'export NES_MAVEN_USER=%q\n' "$NES_MAVEN_USER"
+		printf 'export NES_MAVEN_TOKEN=%q\n' "$NES_MAVEN_TOKEN"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_url=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_url"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_user=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_user"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_token=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_maven_registry_token"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_registry_user=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_registry_user"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_registry_token=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_registry_token"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_dev_registry_user=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_dev_registry_user"
+		printf 'export ORG_GRADLE_PROJECT_herodevs_nes_dev_registry_token=%q\n' "$ORG_GRADLE_PROJECT_herodevs_nes_dev_registry_token"
+		printf 'export NES_DEV_USER=%q\n' "$NES_DEV_USER"
+		printf 'export NES_DEV_TOKEN=%q\n' "$NES_DEV_TOKEN"
+		printf 'export NES_PROD_USER=%q\n' "$NES_PROD_USER"
+		printf 'export NES_PROD_TOKEN=%q\n' "$NES_PROD_TOKEN"
+		printf 'export ARTIFACTORY_URL=%q\n' "$ARTIFACTORY_URL"
+		printf 'export ARTIFACTORY_USER=%q\n' "$ARTIFACTORY_USER"
+		printf 'export ARTIFACTORY_TOKEN=%q\n' "$ARTIFACTORY_TOKEN"
+	} >"$_hdcreds_tmp" 2>/dev/null; then
+		mv -f "$_hdcreds_tmp" "$_hdcreds_cache" || rm -f "$_hdcreds_tmp"
+	else
+		rm -f "$_hdcreds_tmp"
+	fi
+	umask "$_hdcreds_umask"
+	unset _hdcreds_tmp _hdcreds_umask
+fi
+
+unset _hdcreds_cache
